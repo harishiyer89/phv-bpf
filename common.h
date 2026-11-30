@@ -73,18 +73,29 @@ struct task_record {
 	char comm[TASK_COMM_LEN];
 };
 
-/* 128 bytes. Per-TGID aggregate written by task_file_iter (§7.2). */
+/* 128 bytes. Per-TGID aggregate written by task_file_iter (§7.2). The sums
+ * are over the TCP sockets with an fd in the process at the walk, one term per
+ * fd (a socket dup'd into two fds of one process is summed twice).
+ * chrono_busy is tcp_get_info's busy time: the total of the three chronos,
+ * the in-progress one included, so it is the denominator of the two limited
+ * shares (04 §7.3). start_boottime is the group leader's, so user space can
+ * check the entry against the process key (I10) before using it. first_tid is
+ * the task that created the entry: once the leader has exited its files
+ * pointer is NULL and every thread passes the shared-table skip, so only this
+ * task's table is summed then (probed on 7.0: one socket read as four). */
 struct sock_agg {
 	__u64 bytes_sent, bytes_received, total_retrans;
 	__u64 chrono_busy, chrono_rwnd_lim, chrono_sndbuf_lim;   /* jiffies */
 	__u64 notsent_bytes;
 	__u64 wmem_queued, sndbuf;
 	__u64 drops;
+	__u64 start_boottime;
 	__u32 n_sockets, n_listen, n_err;
 	__u32 backlog_ratio_max;   /* x65536 */
 	__u32 rcvbuf_ratio_max;    /* x65536 */
 	__u32 ca_state_max;
-	__u32 _pad[6];
+	__u32 first_tid;           /* the task whose fd table the entry sums */
+	__u32 _pad[3];
 };
 
 /* 32 bytes. Pass C ring-buffer record. */

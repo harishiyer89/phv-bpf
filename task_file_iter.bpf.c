@@ -2,29 +2,209 @@
 // Copyright (c) 2026 UnBuild Labs
 // Pass B: per-TGID TCP socket aggregate, computed IN THE KERNEL (D2, §7.3).
 //
-//   - bpf_sock_from_file(file) (5.11+) selects sockets; AF_INET/AF_INET6 + IPPROTO_TCP only
-//   - skip a task when task->files == group_leader->files && pid != tgid (dedupes threads on any kernel)
-//   - chronos in jiffies including the in-progress chrono (tcp_get_info semantics)
-//   - icsk_ca_state via BPF_CORE_READ_BITFIELD_PROBED
+// The program transcribes kernel fields and sums them per process; nothing
+// here judges them (owner, 2026-09-15: no threshold, baseline or predicate in
+// the C). Rules:
+//   - bpf_sock_from_file(file) (5.11+) selects sockets, bpf_skc_to_tcp_sock
+//     keeps the full TCP ones; AF_INET/AF_INET6 only
+//   - skip a task when task->files == group_leader->files && pid != tgid
+//     (the kernel's task_file walk already skips those threads); once the
+//     leader has exited its files pointer is NULL and neither skip matches, so
+//     then only the task that created the entry (first_tid) is summed: a
+//     process whose leader called pthread_exit with four threads and one
+//     socket read four sockets before this (probed on 7.0)
+//   - chronos in jiffies including the in-progress chrono (tcp_get_info
+//     semantics: busy is the total of the three, 04 §7.3)
+//   - icsk_ca_state and chrono_type via BPF_CORE_READ_BITFIELD_PROBED:
+//     chrono_type is a 2-bit field on 6.8 and a whole byte on 7.0 (probed)
+
+#define PHV_AF_INET  2
+#define PHV_AF_INET6 10
+
+/* self_counters slots 4 and 5 (slot 3 is events.bpf.c's). */
+#define CTR_SOCK_MAP_FULL 4 /* a process's first socket found the map full */
+#define CTR_SOCK_NDC      5 /* a TCP socket carried sk_drop_counters: its drops are not in sk_drops */
+
+#define SOCK_FIXED_ONE 65536
+#define SOCK_RATIO_MAX 0xffffffffULL
+
+/* TCP chrono types (tcp_get_info_chrono_stats: BUSY 1, RWND_LIMITED 2,
+ * SNDBUF_LIMITED 3; chrono_stat[i - 1] holds type i). */
+#define CHRONO_BUSY   1
+#define CHRONO_RWND   2
+#define CHRONO_SNDBUF 3
+
+/* sk_drop_counters (present on 7.0, absent on 6.8: probed). Where a socket
+ * has one, the kernel counts its drops there and not in sk_drops; TCP never
+ * sets it (net/ipv4/raw.c is the setter read), so a non-NULL one is counted
+ * rather than summed. */
+struct sock___ndc {
+	void *sk_drop_counters;
+} __attribute__((preserve_access_index));
 
 /* Named sock_agg in 06 §7.3; bpf2go's -type sock_agg then finds both the
  * struct and this variable and refuses ("found multiple types"), so the map
- * carries the _by_tgid suffix (amendment recorded on #1). */
+ * carries the _by_tgid suffix (amendment recorded on #1). 8,192 entries, more
+ * than the default collect.max_procs (3,072); a process that finds it full is
+ * counted (CTR_SOCK_MAP_FULL) and user space leaves every absent process
+ * unread that tick (I3). */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 8192); /* collect.max_procs; resized at load */
+	__uint(max_entries, 8192);
 	__type(key, __u32);
 	__type(value, struct sock_agg);
 } sock_agg_by_tgid SEC(".maps");
+
+/* agg_of is the process's entry, created zeroed on its first socket. */
+static __always_inline struct sock_agg *agg_of(__u32 tgid, __u32 tid, __u64 start)
+{
+	struct sock_agg *a = bpf_map_lookup_elem(&sock_agg_by_tgid, &tgid);
+	struct sock_agg zero = {};
+
+	if (a)
+		return a;
+
+	zero.start_boottime = start;
+	zero.first_tid = tid;
+	if (bpf_map_update_elem(&sock_agg_by_tgid, &tgid, &zero, BPF_NOEXIST)) {
+		count(CTR_SOCK_MAP_FULL);
+		return NULL;
+	}
+
+	return bpf_map_lookup_elem(&sock_agg_by_tgid, &tgid);
+}
+
+/* add_chronos sums the three chronos the way tcp_get_info does: the running
+ * one gains tcp_jiffies32 - chrono_start ((u32)jiffies, include/net/tcp.h). */
+static __always_inline void add_chronos(struct sock_agg *a, struct tcp_sock *tp)
+{
+	__u32 type = BPF_CORE_READ_BITFIELD_PROBED(tp, chrono_type);
+	__u32 run = (__u32)bpf_jiffies64() - tp->chrono_start;
+	__u64 busy = tp->chrono_stat[0];
+	__u64 rwnd = tp->chrono_stat[1];
+	__u64 sndbuf = tp->chrono_stat[2];
+
+	if (type == CHRONO_BUSY)
+		busy += run;
+	else if (type == CHRONO_RWND)
+		rwnd += run;
+	else if (type == CHRONO_SNDBUF)
+		sndbuf += run;
+
+	a->chrono_busy += busy + rwnd + sndbuf;
+	a->chrono_rwnd_lim += rwnd;
+	a->chrono_sndbuf_lim += sndbuf;
+}
+
+/* ratio is num * 65536 / den, saturated at u32 (den > 0). */
+static __always_inline __u32 ratio(__u64 num, __u64 den)
+{
+	__u64 r = num * SOCK_FIXED_ONE / den;
+
+	return r > SOCK_RATIO_MAX ? (__u32)SOCK_RATIO_MAX : (__u32)r;
+}
+
+/* add_listener records a listening socket's accept-queue fill. */
+static __always_inline void add_listener(struct sock_agg *a, struct sock *sk)
+{
+	__u32 max = sk->sk_max_ack_backlog;
+	__u32 r;
+
+	a->n_listen++;
+	if (max == 0)
+		return;
+
+	r = ratio(sk->sk_ack_backlog, max);
+	if (r > a->backlog_ratio_max)
+		a->backlog_ratio_max = r;
+}
+
+/* add_conn sums a connection's counters and keeps its maxima. notsent is
+ * max(0, write_seq - snd_nxt) in 32-bit sequence space, as tcp_get_info. */
+static __always_inline void add_conn(struct sock_agg *a, struct tcp_sock *tp, struct sock *sk)
+{
+	__s32 notsent = (__s32)(tp->write_seq - tp->snd_nxt);
+	int rmem = sk->sk_backlog.rmem_alloc.counter;
+	int rcvbuf = sk->sk_rcvbuf;
+	__u32 ca = BPF_CORE_READ_BITFIELD_PROBED(&tp->inet_conn, icsk_ca_state);
+
+	a->bytes_sent += tp->bytes_sent;
+	a->bytes_received += tp->bytes_received;
+	a->total_retrans += tp->total_retrans;
+	add_chronos(a, tp);
+
+	if (notsent > 0)
+		a->notsent_bytes += (__u32)notsent;
+
+	if (rcvbuf > 0 && rmem > 0) {
+		__u32 r = ratio((__u32)rmem, (__u32)rcvbuf);
+
+		if (r > a->rcvbuf_ratio_max)
+			a->rcvbuf_ratio_max = r;
+	}
+
+	if (ca > a->ca_state_max)
+		a->ca_state_max = ca;
+}
+
+/* add_common sums what every TCP socket carries, listener or not. */
+static __always_inline void add_common(struct sock_agg *a, struct sock *sk)
+{
+	a->n_sockets++;
+	if (sk->sk_err)
+		a->n_err++;
+
+	if (sk->sk_wmem_queued > 0)
+		a->wmem_queued += (__u32)sk->sk_wmem_queued;
+	if (sk->sk_sndbuf > 0)
+		a->sndbuf += (__u32)sk->sk_sndbuf;
+
+	a->drops += (__u32)sk->sk_drops.counter;
+	if (bpf_core_field_exists(((struct sock___ndc *)sk)->sk_drop_counters) &&
+	    ((struct sock___ndc *)sk)->sk_drop_counters)
+		count(CTR_SOCK_NDC);
+}
 
 SEC("iter/task_file")
 int phv_task_file(struct bpf_iter__task_file *ctx)
 {
 	struct task_struct *t = ctx->task;
 	struct file *f = ctx->file;
+	struct socket *so;
+	struct tcp_sock *tp;
+	struct sock *sk;
+	struct sock_agg *a;
 
 	if (!t || !f)
+		return 0; /* the walk's final call (stop) carries no object */
+
+	if (t->pid != t->tgid && t->files == t->group_leader->files)
 		return 0;
-	/* TODO(M5): dedupe threads; sk = bpf_sock_from_file(f); aggregate into sock_agg[tgid]. */
+
+	so = bpf_sock_from_file(f);
+	if (!so)
+		return 0;
+
+	tp = bpf_skc_to_tcp_sock(so->sk);
+	if (!tp)
+		return 0;
+
+	sk = &tp->inet_conn.icsk_inet.sk;
+	if (sk->__sk_common.skc_family != PHV_AF_INET && sk->__sk_common.skc_family != PHV_AF_INET6)
+		return 0;
+
+	a = agg_of(t->tgid, t->pid, t->group_leader->start_boottime);
+	if (!a)
+		return 0;
+
+	if (t->pid != a->first_tid && !t->group_leader->files)
+		return 0; /* the leader exited: its threads share one table, summed once */
+
+	add_common(a, sk);
+	if (sk->__sk_common.skc_state == TCP_LISTEN)
+		add_listener(a, sk);
+	else
+		add_conn(a, tp, sk);
+
 	return 0;
 }
