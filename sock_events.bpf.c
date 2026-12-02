@@ -15,7 +15,9 @@
 // processes (a pre-fork server: the master listens, workers accept). Then the
 // owner is not known at ESTABLISHED: the connection is tagged pending, and it
 // is counted for the process the next walk finds holding it. One that closes
-// before a walk sees it is counted for no process.
+// before a walk sees it is counted for no process (CTR_SOCK_PENDING, apart
+// from CTR_SOCK_UNOWNED so that user space can tell a shared listener's short
+// connections from a tag the node lost).
 //
 // Every map here is bounded and nothing is allocated per socket: socket-local
 // storage would be kernel memory charged to the agent for every TCP socket on
@@ -26,8 +28,9 @@
 // The programs count; what a rate of connections or resets means for a
 // process is decided in Go (condense).
 
-#define CTR_SOCK_UNOWNED  6 /* an event on a socket with no owner: not counted for any process */
+#define CTR_SOCK_UNOWNED  6 /* an event on a socket with no owner tag, or an accept on a port with no entry: not counted for any process */
 #define CTR_SOCK_TAG_FAIL 7 /* an owner tag or a count entry the kernel could not allocate */
+#define CTR_SOCK_PENDING  8 /* an event on a connection accepted from a shared listener that no walk had yet found a holder for: not counted for any process */
 
 /* Owner tags by socket cookie. LRU and bounded: past 65,536 tagged sockets
  * the least recently used tag is dropped, that socket's events are counted for
@@ -70,12 +73,16 @@ struct {
  * only then, and on every WALK_TAG_EVERY-th walk, the first included: that is
  * when sockets older than the programs, tags the LRU dropped and connections
  * passed between processes are put right. Listeners are few and are handled on
- * every walk. */
+ * every walk. off is written once by the loader when the two programs below
+ * are left unattached by configuration: the walk then tags nothing, so no
+ * part of this file costs anything on such a node. */
 #define WALK_TAG_EVERY 12
 
 struct walk_clock {
 	__u64 seq;
 	__u64 tag_until;
+	__u32 off;
+	__u32 _pad;
 };
 
 struct {
@@ -163,7 +170,7 @@ static __always_inline void untag(struct sock *sk, int listening)
 	id = *owner;
 	bpf_map_delete_elem(&sock_owner, &cookie);
 	if (id.flags & OWNER_PENDING)
-		count(CTR_SOCK_UNOWNED); /* closed before a walk found its holder */
+		count(CTR_SOCK_PENDING); /* closed before a walk found its holder */
 	if (!listening)
 		return;
 
@@ -245,8 +252,13 @@ int BPF_PROG(phv_tcp_reset, struct sock *sk)
 	__u64 cookie = bpf_get_socket_cookie(sk);
 	struct sock_owner_id id, *owner = bpf_map_lookup_elem(&sock_owner, &cookie);
 
-	if (!owner || (owner->flags & OWNER_PENDING)) {
-		count(CTR_SOCK_UNOWNED); /* no owner, or one the walk has not found yet */
+	if (!owner) {
+		count(CTR_SOCK_UNOWNED);
+		return 0;
+	}
+
+	if (owner->flags & OWNER_PENDING) {
+		count(CTR_SOCK_PENDING); /* a holder the walk has not found yet */
 		return 0;
 	}
 
@@ -310,9 +322,13 @@ static __always_inline void tag_listener(struct sock *sk, struct sock_owner_id *
 static __always_inline void tag_walked(struct task_struct *t, struct sock *sk)
 {
 	int listening = sk->__sk_common.skc_state == TCP_LISTEN;
+	struct walk_clock *w = walk_clock_get();
 	struct sock_owner_id id = {}, *owner;
 	int moved, pending;
 	__u64 cookie;
+
+	if (w && w->off)
+		return;
 
 	if (!listening && !walk_tags())
 		return;

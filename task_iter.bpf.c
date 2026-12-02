@@ -41,7 +41,7 @@ const struct task_record *phv_task_record_anchor __attribute__((unused));
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 8);
+	__uint(max_entries, 9);
 	__type(key, __u32);
 	__type(value, __u64);
 } self_counters SEC(".maps");
