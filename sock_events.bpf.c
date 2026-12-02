@@ -12,7 +12,11 @@
 // connection's tag to the process it finds holding it. An accepted connection
 // takes its listener's owner from listen_owner, keyed by network namespace
 // and local port -- unless the walk has found that listener under several
-// processes (a pre-fork server: the master listens, workers accept). Then the
+// processes (a pre-fork server: the master listens, workers accept). A
+// listener opened as MPTCP keeps its TCP listener inside the MPTCP socket, in
+// no file table; the walk writes the port's entry from the MPTCP socket it
+// does find (tag_mptcp_listener), which covers the connections that reach a
+// file table as TCP sockets. When the listener is shared, the
 // owner is not known at ESTABLISHED: the connection is tagged pending, and it
 // is counted for the process the next walk finds holding it. One that closes
 // before a walk sees it is counted for no process (CTR_SOCK_PENDING, apart

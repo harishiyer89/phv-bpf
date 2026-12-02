@@ -179,6 +179,48 @@ static __always_inline void add_common(struct sock_agg *a, struct sock *sk)
 		count(CTR_SOCK_NDC);
 }
 
+/* tag_mptcp_listener is the socket walk's part for a file that is not a TCP
+ * socket. A listener opened as MPTCP (protocol 262) is one: the kernel keeps
+ * the TCP listener that accepts inside it, in no file table, so the walk never
+ * meets that one and its port has no entry unless listen() ran after the
+ * programs were attached. The MPTCP socket carries the same network namespace
+ * and local port and is in TCP_LISTEN (probed on 6.8: getsockname and
+ * SO_ACCEPTCONN on such a socket, and the entries a walk wrote for it), which
+ * is all a port's entry is keyed by, so the entry is written from it and the
+ * TCP listener is not looked for. The protocol is asked first and decides
+ * alone: a listening Unix socket is in TCP_LISTEN too. The family is not
+ * asked (reasoned, not probed: an MPTCP socket is created only for IPv4 or
+ * IPv6).
+ *
+ * Only the entry: the MPTCP socket gets no tag of its own, because no program
+ * here sees it close (phv_sock_state takes TCP sockets), and a port held
+ * under several processes is still marked shared from the entry (tag_listener
+ * in sock_events.bpf.c). A shared port's connections are then pending as any
+ * shared listener's are, and the walk can count one only if it finds it as a
+ * TCP socket in a file table (one that stayed MPTCP is not one; what becomes
+ * of its count is not probed). When a listener older than the programs
+ * closes, its entry stays -- its TCP listener had no tag, so untag does not
+ * reach the entry -- until a listen() on that port rewrites it or the table
+ * drops it; meanwhile it names a port nothing accepts on. A process whose
+ * leader has exited is visited once per thread and writes the same entry each
+ * time. */
+static __always_inline void tag_mptcp_listener(struct task_struct *t, struct sock *sk)
+{
+	struct sock_owner_id id = {};
+	struct walk_clock *w;
+
+	if (sk->sk_protocol != IPPROTO_MPTCP || sk->__sk_common.skc_state != TCP_LISTEN)
+		return; /* first: every UDP and Unix socket on the node comes this way */
+
+	w = walk_clock_get();
+	if (w && w->off)
+		return;
+
+	id.start_boottime = t->group_leader->start_boottime;
+	id.tgid = t->tgid;
+	tag_listener(sk, &id, 0);
+}
+
 SEC("iter/task_file")
 int phv_task_file(struct bpf_iter__task_file *ctx)
 {
@@ -202,8 +244,10 @@ int phv_task_file(struct bpf_iter__task_file *ctx)
 		return 0;
 
 	tp = bpf_skc_to_tcp_sock(so->sk);
-	if (!tp)
+	if (!tp) {
+		tag_mptcp_listener(t, so->sk); /* its TCP listener is in no file table (#151) */
 		return 0;
+	}
 
 	sk = &tp->inet_conn.icsk_inet.sk;
 	if (sk->__sk_common.skc_family != PHV_AF_INET && sk->__sk_common.skc_family != PHV_AF_INET6)
