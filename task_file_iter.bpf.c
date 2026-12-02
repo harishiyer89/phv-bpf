@@ -189,8 +189,10 @@ int phv_task_file(struct bpf_iter__task_file *ctx)
 	struct sock *sk;
 	struct sock_agg *a;
 
-	if (!t || !f)
-		return 0; /* the walk's final call (stop) carries no object */
+	if (!t || !f) { /* the walk's final call (stop) carries no object */
+		walk_done();
+		return 0;
+	}
 
 	if (t->pid != t->tgid && t->files == t->group_leader->files)
 		return 0;
@@ -214,6 +216,7 @@ int phv_task_file(struct bpf_iter__task_file *ctx)
 	if (t->pid != a->first_tid && !t->group_leader->files)
 		return 0; /* the leader exited: its threads share one table, summed once */
 
+	tag_walked(t, sk);
 	add_common(a, sk);
 	if (sk->__sk_common.skc_state == TCP_LISTEN)
 		add_listener(a, sk);

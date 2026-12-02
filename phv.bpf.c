@@ -8,6 +8,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_endian.h>
 #include "common.h"
 
 /* One of the six strings the kernel accepts (include/linux/license.h). Without
@@ -17,5 +18,6 @@
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 #include "task_iter.bpf.c"
+#include "sock_events.bpf.c"
 #include "task_file_iter.bpf.c"
 #include "events.bpf.c"

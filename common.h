@@ -101,6 +101,41 @@ struct sock_agg {
 	__u32 _pad;
 };
 
+/* 16 bytes. The process a socket's events are counted under: its tgid and its
+ * leader's start time, so a reused tgid is another process (I10). The value of
+ * sock_owner and listen_owner, and the key of the counts. */
+struct sock_owner_id {
+	__u64 start_boottime;
+	__u32 tgid;
+	__u32 flags; /* OWNER_* in a map value; always 0 in the counts' key */
+};
+
+/* sock_owner: an accepted connection of a listener several processes hold. Its
+ * owner is not known until the walk finds the process holding it, and it is
+ * counted then. */
+#define OWNER_PENDING 1
+/* listen_owner: the walk found the port under more than one process (a
+ * pre-fork server, or a listener per worker), so the entry's process is only
+ * one of its holders. Bit 0; the bits above it are the number of the walk that
+ * set it (tag_listener). The two flags live in different maps. */
+#define OWNER_SHARED 1
+
+/* 16 bytes. listen_owner's key: the listener's network namespace (its cookie,
+ * never reused) and local port. */
+struct listen_key {
+	__u64 netns;
+	__u16 port;
+	__u16 _pad;
+	__u32 _pad2;
+};
+
+/* 8 bytes. One owner's counts since user space last drained them: TCP
+ * connections that reached ESTABLISHED and resets received. */
+struct sock_events {
+	__u32 established;
+	__u32 resets;
+};
+
 /* 32 bytes. Pass C ring-buffer record. */
 #define EV_OOM_KILL       1
 #define EV_BLOCK_RQ_ERROR 2

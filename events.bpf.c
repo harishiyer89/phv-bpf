@@ -4,7 +4,8 @@
 //
 // Attached in v1: oom/mark_victim, block/block_rq_error (5.14+), skb/kfree_skb.
 // Opt-in (D12): tracepoint/syscalls/sys_exit_{openat,write,pwrite64,writev}.
-// Not attached (D13): sched_process_{exec,exit}, tcp_retransmit_skb, tcp_receive_reset.
+// Not attached (D13): sched_process_{exec,exit}, tcp_retransmit_skb. tcp_receive_reset
+// and inet_sock_set_state are in sock_events.bpf.c (D13 as amended, 2026-12-02).
 //
 // The programs transcribe kernel fields and count; which drops are errors, and
 // what a kill or a request error means for a process or the node, is decided in
