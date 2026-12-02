@@ -119,6 +119,17 @@ static __always_inline void add_listener(struct sock_agg *a, struct sock *sk)
 		a->backlog_ratio_max = r;
 }
 
+/* add_window counts a connection whose peer's window is zero (snd_wnd, 04
+ * §7.3: the peer has stopped taking data). A socket still connecting has a
+ * snd_wnd of zero (probed on 5.15, 6.1, 6.6, 6.8 and 6.12), so only
+ * TCP_ESTABLISHED is looked at; a half-closed connection (CLOSE_WAIT) that is
+ * still sending is therefore not counted. */
+static __always_inline void add_window(struct sock_agg *a, struct tcp_sock *tp, struct sock *sk)
+{
+	if (sk->__sk_common.skc_state == TCP_ESTABLISHED && tp->snd_wnd == 0)
+		a->n_snd_wnd_zero++;
+}
+
 /* add_conn sums a connection's counters and keeps its maxima. notsent is
  * max(0, write_seq - snd_nxt) in 32-bit sequence space, as tcp_get_info. */
 static __always_inline void add_conn(struct sock_agg *a, struct tcp_sock *tp, struct sock *sk)
@@ -132,6 +143,7 @@ static __always_inline void add_conn(struct sock_agg *a, struct tcp_sock *tp, st
 	a->bytes_received += tp->bytes_received;
 	a->total_retrans += tp->total_retrans;
 	add_chronos(a, tp);
+	add_window(a, tp, sk);
 
 	if (notsent > 0)
 		a->notsent_bytes += (__u32)notsent;

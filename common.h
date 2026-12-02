@@ -95,7 +95,8 @@ struct sock_agg {
 	__u32 rcvbuf_ratio_max;    /* x65536 */
 	__u32 ca_state_max;
 	__u32 first_tid;           /* the task whose fd table the entry sums */
-	__u32 _pad[3];
+	__u32 n_snd_wnd_zero;      /* established connections whose peer's window is zero (snd_wnd) */
+	__u32 _pad[2];
 };
 
 /* 32 bytes. Pass C ring-buffer record. */
