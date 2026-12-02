@@ -142,6 +142,8 @@ static __always_inline void add_conn(struct sock_agg *a, struct tcp_sock *tp, st
 	a->bytes_sent += tp->bytes_sent;
 	a->bytes_received += tp->bytes_received;
 	a->total_retrans += tp->total_retrans;
+	a->bytes_retrans += tp->bytes_retrans;
+	a->dsack_dups += tp->dsack_dups;
 	add_chronos(a, tp);
 	add_window(a, tp, sk);
 
