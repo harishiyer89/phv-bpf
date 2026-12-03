@@ -187,10 +187,9 @@ static __always_inline void add_common(struct sock_agg *a, struct sock *sk)
  * and local port and is in TCP_LISTEN (probed on 6.8: getsockname and
  * SO_ACCEPTCONN on such a socket, and the entries a walk wrote for it), which
  * is all a port's entry is keyed by, so the entry is written from it and the
- * TCP listener is not looked for. The protocol is asked first and decides
- * alone: a listening Unix socket is in TCP_LISTEN too. The family is not
- * asked (reasoned, not probed: an MPTCP socket is created only for IPv4 or
- * IPv6).
+ * TCP listener is not looked for. The caller (mptcp_listener) has asked the
+ * protocol and the state. The family is not asked (reasoned, not probed: an
+ * MPTCP socket is created only for IPv4 or IPv6).
  *
  * Only the entry: the MPTCP socket gets no tag of its own, because no program
  * here sees it close (phv_sock_state takes TCP sockets), and a port held
@@ -209,9 +208,6 @@ static __always_inline void tag_mptcp_listener(struct task_struct *t, struct soc
 	struct sock_owner_id id = {};
 	struct walk_clock *w;
 
-	if (sk->sk_protocol != IPPROTO_MPTCP || sk->__sk_common.skc_state != TCP_LISTEN)
-		return; /* first: every UDP and Unix socket on the node comes this way */
-
 	w = walk_clock_get();
 	if (w && w->off)
 		return;
@@ -219,6 +215,74 @@ static __always_inline void tag_mptcp_listener(struct task_struct *t, struct soc
 	id.start_boottime = t->group_leader->start_boottime;
 	id.tgid = t->tgid;
 	tag_listener(sk, &id, 0);
+}
+
+/* add_mptcp_listener counts the TCP listener an MPTCP listener keeps inside
+ * it, and reads that one's accept queue. The MPTCP socket's own
+ * sk_ack_backlog over sk_max_ack_backlog read 0 with three plain TCP
+ * connections waiting (probed on 6.8, 2026-12-03); the socket
+ * mptcp_sock.first points at read three of the backlog asked for (the kernel
+ * tests hold it to that on 5.15, 6.1, 6.6, 6.8 and 6.12). It is reached with
+ * probe reads, because the walk's pointer is typed as a sock. Where the
+ * kernel's BTF has no mptcp_sock.first the loader sets the guard to 0 and
+ * nothing is read (cilium/ebpf coreCalculateFixups, read; no such kernel was
+ * run). A first that is NULL, or not itself in TCP_LISTEN, counts nothing:
+ * nothing holds first for the walk as the file holds the MPTCP socket, so a
+ * listener being torn down can be read stale for one walk, into its own
+ * process's figures. No test builds that state.
+ *
+ * It is counted as a plain TCP listener is, as one socket and one listener,
+ * so a server reads the same whichever way it listens. The inner socket's
+ * error, queued bytes, send buffer and drops (add_common) are not read. */
+static __always_inline void add_mptcp_listener(struct sock_agg *a, struct sock *sk)
+{
+	struct mptcp_sock *msk = (struct mptcp_sock *)sk;
+	struct sock *first;
+	__u32 max, r;
+
+	if (!bpf_core_field_exists(msk->first))
+		return;
+
+	first = BPF_CORE_READ(msk, first);
+	if (!first || BPF_CORE_READ(first, __sk_common.skc_state) != TCP_LISTEN)
+		return;
+
+	a->n_sockets++;
+	a->n_listen++;
+
+	max = BPF_CORE_READ(first, sk_max_ack_backlog);
+	if (max == 0)
+		return;
+
+	r = ratio(BPF_CORE_READ(first, sk_ack_backlog), max);
+	if (r > a->backlog_ratio_max)
+		a->backlog_ratio_max = r;
+}
+
+/* mptcp_listener is the walk's whole part for a socket that is not a TCP
+ * one. The protocol is asked first and decides alone: every UDP and Unix
+ * socket on the node comes this way, and a listening Unix socket is in
+ * TCP_LISTEN too. The port's entry is written before the process's sums are
+ * looked for, so a full sums table costs no entry; the sums follow the rule
+ * of the TCP sockets below (a process whose leader has exited is summed by
+ * the task that created its entry). */
+static __always_inline void mptcp_listener(struct task_struct *t, struct sock *sk)
+{
+	struct sock_agg *a;
+
+	if (sk->sk_protocol != IPPROTO_MPTCP || sk->__sk_common.skc_state != TCP_LISTEN)
+		return;
+
+	tag_mptcp_listener(t, sk);
+
+	a = agg_of(t->tgid, t->pid, t->group_leader->start_boottime);
+	if (!a)
+		return;
+
+	if (t->pid != a->first_tid && !t->group_leader->files)
+		return;
+
+	add_mptcp_listener(a, sk);
 }
 
 SEC("iter/task_file")
@@ -245,7 +309,7 @@ int phv_task_file(struct bpf_iter__task_file *ctx)
 
 	tp = bpf_skc_to_tcp_sock(so->sk);
 	if (!tp) {
-		tag_mptcp_listener(t, so->sk); /* its TCP listener is in no file table (#151) */
+		mptcp_listener(t, so->sk); /* its TCP listener is in no file table (#151) */
 		return 0;
 	}
 
