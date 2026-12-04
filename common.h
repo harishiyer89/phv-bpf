@@ -55,6 +55,8 @@ struct task_record {
 	__u64 wpcopy_delay, irq_delay;
 
 	__u32 blkio_count, swapin_count, freepages_count, thrashing_count;
+	__u32 nr_migrations;    /* se.nr_migrations, its low 32 bits: the count of moves between CPUs (05 bit 7).
+	                         * It takes the four bytes that were tail padding, so the record is still 336. */
 
 	__s32 nr_dirtied, nr_dirtied_pause;
 

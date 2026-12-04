@@ -138,6 +138,7 @@ static __always_inline void fill_cpu(struct task_record *rec, struct task_struct
 	rec->stime = t->stime;
 	rec->gtime = t->gtime;
 	rec->sum_exec_runtime = t->se.sum_exec_runtime;
+	rec->nr_migrations = (__u32)t->se.nr_migrations; /* plain in sched_entity on every kernel, no config option (sched.h, v5.15 to v6.12) */
 	rec->nvcsw = t->nvcsw;
 	rec->nivcsw = t->nivcsw;
 
