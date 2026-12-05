@@ -55,6 +55,49 @@ struct {
 	__type(value, struct sock_agg);
 } sock_agg_by_tgid SEC(".maps");
 
+/* The walk's place for its markers (#156 step d): the tgid of the process the
+ * last file visited belonged to. The walk writes the tgid (4 bytes) to the
+ * seq_file on the first file of each process, so a reader that asks for 4k
+ * bytes ends its read after k processes, and the next read goes on from the
+ * next file, inside the same process or not (probed on 5.15, 6.1, 6.6, 6.8,
+ * 6.12 and 7.0, 2026-12-05: every file visited once, the final call once). The
+ * marker only says which process the walk reached in which read; the map's
+ * sums are the walk's output, as before. A process met again after another's
+ * files (a thread with its own fd table, or an exited leader's threads) is
+ * marked again. The walk's final call clears the place, and user space clears
+ * it as a pass opens (a walk closed before its end makes no final call). Two
+ * walks read at once share it, which can move where a read ends, add a marker
+ * or drop one: it paces the walk and carries no figure. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} walk_place SEC(".maps");
+
+/* mark_process writes the walk's marker, the tgid, on a process's first file. */
+static __always_inline void mark_process(struct bpf_iter__task_file *ctx, __u32 tgid)
+{
+	__u32 zero = 0;
+	__u32 *last = bpf_map_lookup_elem(&walk_place, &zero);
+
+	if (!last || *last == tgid)
+		return;
+
+	*last = tgid;
+	bpf_seq_write(ctx->meta->seq, &tgid, sizeof(tgid));
+}
+
+/* clear_place forgets the last process at the walk's end. */
+static __always_inline void clear_place(void)
+{
+	__u32 zero = 0;
+	__u32 *last = bpf_map_lookup_elem(&walk_place, &zero);
+
+	if (last)
+		*last = 0;
+}
+
 /* agg_of is the process's entry, created zeroed on its first socket. */
 static __always_inline struct sock_agg *agg_of(__u32 tgid, __u32 tid, __u64 start)
 {
@@ -297,11 +340,14 @@ int phv_task_file(struct bpf_iter__task_file *ctx)
 
 	if (!t || !f) { /* the walk's final call (stop) carries no object */
 		walk_done();
+		clear_place();
 		return 0;
 	}
 
 	if (t->pid != t->tgid && t->files == t->group_leader->files)
 		return 0;
+
+	mark_process(ctx, t->tgid);
 
 	so = bpf_sock_from_file(f);
 	if (!so)
